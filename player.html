@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PLY Sequence Player</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #1b1d21; color: #e6e6e6;
+    font: 14px/1.4 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; overflow: hidden; }
+  #view { position: fixed; inset: 0; }
+  #bar { position: fixed; left: 0; right: 0; bottom: 0; display: flex; gap: 10px; align-items: center;
+    padding: 10px 14px; background: rgba(20,22,26,.85); backdrop-filter: blur(6px); }
+  #bar button { background: #2d3138; color: #eee; border: 1px solid #444a53; border-radius: 6px;
+    padding: 5px 10px; cursor: pointer; font: inherit; min-width: 36px; }
+  #bar button:hover { background: #3a3f48; }
+  #bar button.on { background: #3d5a80; border-color: #5b7fb0; }
+  #seek { flex: 1; accent-color: #6fa3e0; }
+  #frame { font-variant-numeric: tabular-nums; min-width: 90px; text-align: right; }
+  #fps { width: 52px; background: #2d3138; color: #eee; border: 1px solid #444a53; border-radius: 6px; padding: 4px; }
+  #status { position: fixed; top: 12px; left: 14px; font-size: 13px; color: #aab; pointer-events: none; }
+  #progress { position: fixed; top: 0; left: 0; height: 3px; background: #6fa3e0; width: 0; transition: width .2s; }
+  #err { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; text-align: center; padding: 20px; }
+  label { display: flex; align-items: center; gap: 4px; white-space: nowrap; }
+</style>
+<script type="importmap">
+{ "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="view"></div>
+<div id="progress"></div>
+<div id="status">Loading…</div>
+<div id="err"></div>
+<div id="bar">
+  <button id="play" title="Play / pause (space)">▶</button>
+  <input id="seek" type="range" min="0" max="0" value="0" step="1">
+  <span id="frame">0 / 0</span>
+  <label>fps <input id="fps" type="number" min="1" max="120" value="30"></label>
+  <button id="loop" class="on" title="Loop">⟲</button>
+  <button id="lit" class="on" title="Shading on/off">Lit</button>
+  <button id="wire" title="Wireframe">Wire</button>
+  <button id="flip" title="Flip upside down">Flip</button>
+  <button id="reset" title="Reset camera">⌂</button>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { PLYLoader } from 'three/addons/loaders/PLYLoader.js';
+
+// ---------- URL parameters ----------
+// ?q=sample/move/video     folder holding 00000000.ply, 00000001.ply, ...
+// &fps=30                  playback rate
+// &n=168                   number of frames (optional; otherwise probed until a 404)
+// &start=0                 first frame index
+// &digits=8                zero-padding of file names
+const params = new URLSearchParams(location.search);
+const q = (params.get('q') || '').trim();
+const fpsParam = parseFloat(params.get('fps')) || 30;
+const nParam = parseInt(params.get('n')) || 0;
+const start = parseInt(params.get('start')) || 0;
+const digits = parseInt(params.get('digits')) || 8;
+
+const $ = id => document.getElementById(id);
+const statusEl = $('status');
+
+function fail(msg) {
+  $('err').style.display = 'flex';
+  $('err').innerHTML = msg;
+  statusEl.textContent = '';
+}
+
+if (!q) {
+  fail('No sequence given.<br><br>Use <code>?q=sample/move/video</code> to play ' +
+       '<code>/sample/move/video/00000000.ply</code>, <code>00000001.ply</code>, …');
+  throw new Error('missing q');
+}
+
+// Absolute URL -> used as is. Otherwise relative to the site root (e.g. digitalworlds.github.io/).
+const base = /^https?:\/\//i.test(q)
+  ? q.replace(/\/?$/, '/')
+  : new URL('/' + q.replace(/^\/+|\/+$/g, '') + '/', location.origin).href;
+const frameUrl = i => base + String(start + i).padStart(digits, '0') + '.ply';
+
+// ---------- Three.js scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+$('view').appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x1b1d21);
+const camera = new THREE.PerspectiveCamera(40, innerWidth / innerHeight, 0.01, 1000);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x444455, 1.6));
+const sun = new THREE.DirectionalLight(0xffffff, 1.4);
+camera.add(sun); sun.position.set(1, 2, 3);
+scene.add(camera);
+
+const litMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.85, metalness: 0, side: THREE.DoubleSide });
+const flatMat = new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide });
+const group = new THREE.Group();          // used for flipping
+scene.add(group);
+const mesh = new THREE.Mesh(new THREE.BufferGeometry(), litMat);
+group.add(mesh);
+const grid = new THREE.GridHelper(4, 20, 0x555b66, 0x33373e);
+scene.add(grid);
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+let home = null;
+function frameCamera(geom) {
+  geom.computeBoundingBox();
+  const box = geom.boundingBox.clone().applyMatrix4(group.matrixWorld);
+  const c = box.getCenter(new THREE.Vector3());
+  const size = box.getSize(new THREE.Vector3());
+  const r = Math.max(size.x, size.y, size.z) || 1;
+  const dist = r * 1.6 / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) / 2;
+  home = { target: c.clone(), pos: c.clone().add(new THREE.Vector3(0, r * 0.15, dist)) };
+  grid.position.set(c.x, box.min.y, c.z);
+  resetCamera();
+}
+function resetCamera() {
+  if (!home) return;
+  camera.position.copy(home.pos);
+  controls.target.copy(home.target);
+  camera.near = 0.01; camera.far = 1000; camera.updateProjectionMatrix();
+  controls.update();
+}
+
+// ---------- Loading ----------
+const loader = new PLYLoader();
+const frames = [];        // index -> BufferGeometry
+let total = nParam || Infinity;  // becomes known once we hit a 404
+let loaded = 0;
+
+async function loadFrame(i) {
+  const res = await fetch(frameUrl(i));
+  if (!res.ok) return null;
+  const geom = loader.parse(await res.arrayBuffer());
+  if (!geom.index && geom.attributes.position.count === 0) return null;
+  geom.computeVertexNormals();
+  return geom;
+}
+
+function updateLoadUI() {
+  const known = Number.isFinite(total);
+  $('progress').style.width = known ? (100 * loaded / total) + '%' : '30%';
+  statusEl.textContent = loaded < total
+    ? `Loading ${loaded}${known ? ' / ' + total : ''} frames…`
+    : `${total} frames · ${base.replace(location.origin, '')}`;
+  if (known && loaded >= total) setTimeout(() => $('progress').style.opacity = 0, 400);
+}
+
+async function loadAll() {
+  const CONCURRENCY = 6;
+  let next = 0;
+  async function worker() {
+    while (next < total) {
+      const i = next++;
+      let g;
+      try { g = await loadFrame(i); } catch (e) { g = null; }
+      if (!g) { if (i < total) total = i; continue; }   // first missing file ends the sequence
+      if (i >= total) { g.dispose(); continue; }
+      frames[i] = g; loaded++;
+      if (i === 0) onFirstFrame();
+      updateLoadUI();
+      updateSeekMax();
+    }
+  }
+  await Promise.all(Array.from({ length: CONCURRENCY }, worker));
+  frames.length = total;
+  loaded = Math.min(loaded, total);
+  if (total === 0) fail(`No frames found at <code>${frameUrl(0)}</code>`);
+  updateLoadUI(); updateSeekMax();
+}
+
+// highest index such that all frames 0..k are loaded (playback never skips ahead of loaded data)
+function contiguous() {
+  let k = 0;
+  while (k < frames.length && frames[k]) k++;
+  return k;
+}
+
+// ---------- Playback ----------
+let current = 0, playing = false, fps = fpsParam, acc = 0;
+$('fps').value = fps;
+
+function show(i) {
+  if (!frames[i]) return;
+  current = i;
+  mesh.geometry = frames[i];
+  $('seek').value = i;
+  $('frame').textContent = `${i + 1} / ${Number.isFinite(total) ? total : '…'}`;
+}
+function updateSeekMax() {
+  $('seek').max = Math.max(0, contiguous() - 1);
+  $('frame').textContent = `${current + 1} / ${Number.isFinite(total) ? total : '…'}`;
+}
+function setPlaying(p) {
+  playing = p;
+  $('play').textContent = p ? '❚❚' : '▶';
+}
+function onFirstFrame() {
+  show(0);
+  frameCamera(frames[0]);
+  setPlaying(true);
+}
+
+$('play').onclick = () => {
+  if (!playing && current >= (Number.isFinite(total) ? total : Infinity) - 1) show(0);
+  setPlaying(!playing);
+};
+$('seek').oninput = e => { setPlaying(false); show(+e.target.value); };
+$('fps').onchange = e => { fps = Math.min(120, Math.max(1, +e.target.value || 30)); };
+const toggle = (id, fn) => $(id).onclick = () => fn($(id).classList.toggle('on'));
+toggle('loop', () => {});
+toggle('lit', on => { mesh.material = on ? litMat : flatMat; });
+toggle('wire', on => { litMat.wireframe = flatMat.wireframe = on; });
+toggle('flip', on => { group.rotation.x = on ? Math.PI : 0; group.updateMatrixWorld(); if (frames[0]) frameCamera(frames[current]); });
+$('reset').onclick = resetCamera;
+
+addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT') return;
+  if (e.code === 'Space') { e.preventDefault(); $('play').click(); }
+  if (e.code === 'ArrowRight') { setPlaying(false); show(Math.min(current + 1, contiguous() - 1)); }
+  if (e.code === 'ArrowLeft') { setPlaying(false); show(Math.max(current - 1, 0)); }
+});
+
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = clock.getDelta();
+  if (playing) {
+    acc += dt;
+    const step = 1 / fps;
+    while (acc >= step) {
+      acc -= step;
+      let nxt = current + 1;
+      const done = Number.isFinite(total) && nxt >= total;
+      if (done) {
+        if ($('loop').classList.contains('on')) nxt = 0;
+        else { setPlaying(false); acc = 0; break; }
+      }
+      if (frames[nxt]) show(nxt); else { acc = 0; break; }   // wait for buffering
+    }
+  }
+  controls.update();
+  renderer.render(scene, camera);
+});
+
+loadAll();
+</script>
+</body>
+</html>
