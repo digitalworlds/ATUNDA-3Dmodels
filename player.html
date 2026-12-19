@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PLY Sequence Player</title>
+<title>Mesh Sequence Player</title>
 <style>
   html, body { margin: 0; height: 100%; background: #1b1d21; color: #e6e6e6;
     font: 14px/1.4 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; overflow: hidden; }
@@ -18,7 +18,7 @@
   #frame { font-variant-numeric: tabular-nums; min-width: 90px; text-align: right; }
   #fps { width: 52px; background: #2d3138; color: #eee; border: 1px solid #444a53; border-radius: 6px; padding: 4px; }
   #status { position: fixed; top: 12px; left: 14px; font-size: 13px; color: #aab; pointer-events: none; }
-  #progress { position: fixed; top: 0; left: 0; height: 3px; background: #6fa3e0; width: 0; transition: width .2s; }
+  #progress { position: fixed; top: 0; left: 0; height: 3px; background: #6fa3e0; width: 0; transition: width .2s, opacity .4s; }
   #err { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; text-align: center; padding: 20px; }
   label { display: flex; align-items: center; gap: 4px; white-space: nowrap; }
 </style>
@@ -52,17 +52,22 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { PLYLoader } from 'three/addons/loaders/PLYLoader.js';
 
 // ---------- URL parameters ----------
-// ?q=sample/move/video     folder holding 00000000.ply, 00000001.ply, ...
-// &fps=30                  playback rate
-// &n=168                   number of frames (optional; otherwise probed until a 404)
-// &start=0                 first frame index
-// &digits=8                zero-padding of file names
+// ?q=chokobodi              plays chokobodi.mseq.gz if it exists, otherwise the PLY folder
+//                           chokobodi/00000000.ply, 00000001.ply, ...
+// ?q=path/file.mseq.gz      plays that compressed sequence file
+// &format=ply               skip the compressed file and play the PLY folder
+// &fps=30                   playback rate (default: stored in the file, or 30)
+// &n=168                    PLY only: number of frames (optional; otherwise probed until a 404)
+// &start=0                  PLY only: first frame index
+// &digits=8                 PLY only: zero-padding of file names
+// Relative paths are resolved against this page; start with / for the site root.
 const params = new URLSearchParams(location.search);
 const q = (params.get('q') || '').trim();
-const fpsParam = parseFloat(params.get('fps')) || 30;
+const fpsParam = parseFloat(params.get('fps')) || 0;
 const nParam = parseInt(params.get('n')) || 0;
 const start = parseInt(params.get('start')) || 0;
 const digits = parseInt(params.get('digits')) || 8;
+const forcePly = params.get('format') === 'ply';
 
 const $ = id => document.getElementById(id);
 const statusEl = $('status');
@@ -71,19 +76,21 @@ function fail(msg) {
   $('err').style.display = 'flex';
   $('err').innerHTML = msg;
   statusEl.textContent = '';
+  $('progress').style.opacity = 0;
 }
 
 if (!q) {
-  fail('No sequence given.<br><br>Use <code>?q=sample/move/video</code> to play ' +
-       '<code>/sample/move/video/00000000.ply</code>, <code>00000001.ply</code>, …');
+  fail('No sequence given.<br><br>Use <code>?q=chokobodi</code> to play <code>chokobodi.mseq.gz</code> ' +
+       'or the folder <code>chokobodi/00000000.ply</code>, <code>00000001.ply</code>, …');
   throw new Error('missing q');
 }
 
-// Absolute URL -> used as is. Otherwise relative to the site root (e.g. digitalworlds.github.io/).
-const base = /^https?:\/\//i.test(q)
-  ? q.replace(/\/?$/, '/')
-  : new URL('/' + q.replace(/^\/+|\/+$/g, '') + '/', location.origin).href;
-const frameUrl = i => base + String(start + i).padStart(digits, '0') + '.ply';
+const target = new URL(q, location.href).href;
+const isFile = /\.mseq(\.gz)?$/i.test(new URL(target).pathname);
+const folder = target.replace(/\/+$/, '');
+const mseqUrl = isFile ? target : folder + '.mseq.gz';
+const frameUrl = i => folder + '/' + String(start + i).padStart(digits, '0') + '.ply';
+const shortName = (isFile ? target : folder).replace(location.origin, '');
 
 // ---------- Three.js scene ----------
 const renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -107,6 +114,7 @@ const flatMat = new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.Do
 const group = new THREE.Group();          // used for flipping
 scene.add(group);
 const mesh = new THREE.Mesh(new THREE.BufferGeometry(), litMat);
+mesh.frustumCulled = false;               // vertices move every frame; bounds go stale
 group.add(mesh);
 const grid = new THREE.GridHelper(4, 20, 0x555b66, 0x33373e);
 scene.add(grid);
@@ -118,7 +126,8 @@ addEventListener('resize', () => {
 });
 
 let home = null;
-function frameCamera(geom) {
+function frameCamera() {
+  const geom = mesh.geometry;
   geom.computeBoundingBox();
   const box = geom.boundingBox.clone().applyMatrix4(group.matrixWorld);
   const c = box.getCenter(new THREE.Vector3());
@@ -133,35 +142,152 @@ function resetCamera() {
   if (!home) return;
   camera.position.copy(home.pos);
   controls.target.copy(home.target);
-  camera.near = 0.01; camera.far = 1000; camera.updateProjectionMatrix();
   controls.update();
 }
 
-// ---------- Loading ----------
-const loader = new PLYLoader();
-const frames = [];        // index -> BufferGeometry
-let total = nParam || Infinity;  // becomes known once we hit a 404
-let loaded = 0;
+// ---------- Shared frame store ----------
+// frames[i] holds whatever the active source needs to display frame i; applyFrame(i) shows it.
+const frames = [];
+let total = Infinity;     // becomes known from the file header, &n, or the first missing PLY
+let applyFrame = () => {};
 
-async function loadFrame(i) {
-  const res = await fetch(frameUrl(i));
-  if (!res.ok) return null;
-  const geom = loader.parse(await res.arrayBuffer());
-  if (!geom.index && geom.attributes.position.count === 0) return null;
-  geom.computeVertexNormals();
-  return geom;
+function contiguous() {   // number of frames ready from 0 without gaps (playback never skips ahead)
+  let k = 0;
+  while (k < frames.length && frames[k]) k++;
+  return k;
+}
+function setProgress(frac, text) {
+  $('progress').style.width = (100 * Math.min(1, frac)) + '%';
+  statusEl.textContent = text;
+  if (frac >= 1) setTimeout(() => $('progress').style.opacity = 0, 400);
 }
 
-function updateLoadUI() {
-  const known = Number.isFinite(total);
-  $('progress').style.width = known ? (100 * loaded / total) + '%' : '30%';
-  statusEl.textContent = loaded < total
-    ? `Loading ${loaded}${known ? ' / ' + total : ''} frames…`
-    : `${total} frames · ${base.replace(location.origin, '')}`;
-  if (known && loaded >= total) setTimeout(() => $('progress').style.opacity = 0, 400);
+// ---------- Compressed .mseq(.gz) source (see tools/ply2mseq.py for the layout) ----------
+async function loadMseq(url) {
+  const res = await fetch(url);
+  if (!res.ok) return false;
+  const compressedSize = +res.headers.get('content-length') || 0;
+  let received = 0;
+
+  // Sniff the gzip magic instead of trusting the extension or server headers.
+  const raw = res.body.getReader();
+  const first = await raw.read();
+  if (first.done) return false;
+  received += first.value.length;
+  const gz = first.value[0] === 0x1f && first.value[1] === 0x8b;
+  let stream = new ReadableStream({
+    start(c) { c.enqueue(first.value); },
+    async pull(c) {
+      const r = await raw.read();
+      if (r.done) { c.close(); return; }
+      received += r.value.length;
+      c.enqueue(r.value);
+    },
+  });
+  if (gz) stream = stream.pipeThrough(new DecompressionStream('gzip'));
+  const rd = stream.getReader();
+
+  // Pull exactly n bytes from the stream (returned view is valid until the next call).
+  let buf = new Uint8Array(0), pos = 0;
+  async function take(n) {
+    while (buf.length - pos < n) {
+      const r = await rd.read();
+      if (r.done) throw new Error('file ended early');
+      const rest = buf.subarray(pos);
+      const next = new Uint8Array(rest.length + r.value.length);
+      next.set(rest); next.set(r.value, rest.length);
+      buf = next; pos = 0;
+    }
+    const out = buf.subarray(pos, pos + n);
+    pos += n;
+    return out;
+  }
+
+  const hb = (await take(64)).slice();
+  const h = new DataView(hb.buffer);
+  if (String.fromCharCode(...hb.subarray(0, 4)) !== 'MSEQ') throw new Error('not an MSEQ file');
+  if (h.getUint32(4, true) !== 1) throw new Error('unsupported MSEQ version');
+  const nv = h.getUint32(8, true), nf = h.getUint32(12, true), n = h.getUint32(16, true);
+  const fileFps = h.getFloat32(20, true), step = h.getFloat32(24, true);
+  const origin = [h.getFloat32(28, true), h.getFloat32(32, true), h.getFloat32(36, true)];
+  const flags = h.getUint32(40, true);
+
+  const geom = new THREE.BufferGeometry();
+  // Stored colours are sRGB bytes; convert to linear like PLYLoader does.
+  const rgba = (flags & 1) ? await take(nv * 4) : null;
+  const rgb = new Float32Array(nv * 3), col = new THREE.Color();
+  for (let i = 0; i < nv; i++) {
+    if (rgba) col.setRGB(rgba[i*4] / 255, rgba[i*4+1] / 255, rgba[i*4+2] / 255, THREE.SRGBColorSpace);
+    else col.setRGB(0.8, 0.8, 0.8, THREE.SRGBColorSpace);
+    col.toArray(rgb, i * 3);
+  }
+  geom.setAttribute('color', new THREE.BufferAttribute(rgb, 3));
+  const idxBytes = nf * 3 * ((flags & 2) ? 4 : 2);
+  const ib = (await take(idxBytes + (-idxBytes & 3))).slice(0, idxBytes);
+  geom.setIndex(new THREE.BufferAttribute((flags & 2) ? new Uint32Array(ib.buffer) : new Uint16Array(ib.buffer), 1));
+  const posArr = new Float32Array(nv * 3);
+  geom.setAttribute('position', new THREE.BufferAttribute(posArr, 3).setUsage(THREE.DynamicDrawUsage));
+  mesh.geometry = geom;
+
+  total = n;
+  if (!fpsParam && fileFps > 0) setFps(fileFps);
+
+  // Each frame is kept as quantised u16 positions (component-planar) and expanded on display.
+  applyFrame = i => {
+    const f = frames[i];
+    for (let c = 0; c < 3; c++) {
+      const o = origin[c], base = c * nv;
+      for (let v = 0; v < nv; v++) posArr[v * 3 + c] = o + f[base + v] * step;
+    }
+    geom.attributes.position.needsUpdate = true;
+    geom.computeVertexNormals();
+  };
+
+  const prev = new Uint16Array(nv * 3);
+  const m = nv * 3;
+  for (let k = 0; k < n; k++) {
+    const b = await take(m * 2);
+    const cur = new Uint16Array(m);
+    for (let j = 0; j < m; j++) {
+      const z = b[j] | (b[m + j] << 8);               // low-byte plane, high-byte plane
+      const d = (z >>> 1) ^ -(z & 1);                  // zigzag -> signed delta
+      cur[j] = prev[j] + d;                            // Uint16Array wraps mod 2^16
+    }
+    prev.set(cur);
+    frames[k] = cur;
+    if (k === 0) onFirstFrame();
+    if (k % 10 === 0 || k === n - 1) {
+      const frac = compressedSize ? received / compressedSize : (k + 1) / n;
+      setProgress(k === n - 1 ? 1 : frac,
+        k === n - 1 ? `${n} frames · ${shortName}` : `Loading ${k + 1} / ${n} frames…`);
+      updateSeekMax();
+    }
+  }
+  return true;
 }
 
-async function loadAll() {
+// ---------- PLY folder source ----------
+async function loadPlyFolder() {
+  const loader = new PLYLoader();
+  total = nParam || Infinity;
+  let loaded = 0;
+  applyFrame = i => { mesh.geometry = frames[i]; };
+
+  async function loadFrame(i) {
+    const res = await fetch(frameUrl(i));
+    if (!res.ok) return null;
+    const geom = loader.parse(await res.arrayBuffer());
+    if (geom.attributes.position.count === 0) return null;
+    geom.computeVertexNormals();
+    return geom;
+  }
+  const report = () => {
+    const known = Number.isFinite(total);
+    setProgress(known ? loaded / total : 0.3, loaded < total
+      ? `Loading ${loaded}${known ? ' / ' + total : ''} frames…`
+      : `${total} PLY frames · ${shortName}/`);
+  };
+
   const CONCURRENCY = 6;
   let next = 0;
   async function worker() {
@@ -173,32 +299,26 @@ async function loadAll() {
       if (i >= total) { g.dispose(); continue; }
       frames[i] = g; loaded++;
       if (i === 0) onFirstFrame();
-      updateLoadUI();
-      updateSeekMax();
+      report(); updateSeekMax();
     }
   }
   await Promise.all(Array.from({ length: CONCURRENCY }, worker));
   frames.length = total;
   loaded = Math.min(loaded, total);
-  if (total === 0) fail(`No frames found at <code>${frameUrl(0)}</code>`);
-  updateLoadUI(); updateSeekMax();
-}
-
-// highest index such that all frames 0..k are loaded (playback never skips ahead of loaded data)
-function contiguous() {
-  let k = 0;
-  while (k < frames.length && frames[k]) k++;
-  return k;
+  if (total === 0) return false;
+  report(); updateSeekMax();
+  return true;
 }
 
 // ---------- Playback ----------
-let current = 0, playing = false, fps = fpsParam, acc = 0;
-$('fps').value = fps;
+let current = 0, playing = false, fps = fpsParam || 30, acc = 0;
+function setFps(v) { fps = Math.min(120, Math.max(1, v)); $('fps').value = +fps.toFixed(2); }
+setFps(fps);
 
 function show(i) {
   if (!frames[i]) return;
   current = i;
-  mesh.geometry = frames[i];
+  applyFrame(i);
   $('seek').value = i;
   $('frame').textContent = `${i + 1} / ${Number.isFinite(total) ? total : '…'}`;
 }
@@ -212,21 +332,21 @@ function setPlaying(p) {
 }
 function onFirstFrame() {
   show(0);
-  frameCamera(frames[0]);
+  frameCamera();
   setPlaying(true);
 }
 
 $('play').onclick = () => {
-  if (!playing && current >= (Number.isFinite(total) ? total : Infinity) - 1) show(0);
+  if (!playing && Number.isFinite(total) && current >= total - 1) show(0);
   setPlaying(!playing);
 };
 $('seek').oninput = e => { setPlaying(false); show(+e.target.value); };
-$('fps').onchange = e => { fps = Math.min(120, Math.max(1, +e.target.value || 30)); };
+$('fps').onchange = e => setFps(+e.target.value || 30);
 const toggle = (id, fn) => $(id).onclick = () => fn($(id).classList.toggle('on'));
 toggle('loop', () => {});
 toggle('lit', on => { mesh.material = on ? litMat : flatMat; });
 toggle('wire', on => { litMat.wireframe = flatMat.wireframe = on; });
-toggle('flip', on => { group.rotation.x = on ? Math.PI : 0; group.updateMatrixWorld(); if (frames[0]) frameCamera(frames[current]); });
+toggle('flip', on => { group.rotation.x = on ? Math.PI : 0; group.updateMatrixWorld(); if (frames[current]) frameCamera(); });
 $('reset').onclick = resetCamera;
 
 addEventListener('keydown', e => {
@@ -238,26 +358,38 @@ addEventListener('keydown', e => {
 
 const clock = new THREE.Clock();
 renderer.setAnimationLoop(() => {
-  const dt = clock.getDelta();
+  const dt = Math.min(clock.getDelta(), 0.25);
   if (playing) {
     acc += dt;
-    const step = 1 / fps;
-    while (acc >= step) {
-      acc -= step;
-      let nxt = current + 1;
-      const done = Number.isFinite(total) && nxt >= total;
-      if (done) {
+    const stepT = 1 / fps;
+    let target = -1;
+    while (acc >= stepT) {                       // advance, but only render the last frame reached
+      acc -= stepT;
+      let nxt = (target < 0 ? current : target) + 1;
+      if (Number.isFinite(total) && nxt >= total) {
         if ($('loop').classList.contains('on')) nxt = 0;
         else { setPlaying(false); acc = 0; break; }
       }
-      if (frames[nxt]) show(nxt); else { acc = 0; break; }   // wait for buffering
+      if (!frames[nxt]) { acc = 0; break; }     // wait for buffering
+      target = nxt;
     }
+    if (target >= 0) show(target);
   }
   controls.update();
   renderer.render(scene, camera);
 });
 
-loadAll();
+// ---------- Start ----------
+(async () => {
+  try {
+    if (!forcePly && await loadMseq(mseqUrl)) return;
+    if (isFile) { fail(`Could not load <code>${mseqUrl}</code>`); return; }
+    if (!await loadPlyFolder()) fail(`Nothing found at <code>${mseqUrl}</code> or <code>${frameUrl(0)}</code>`);
+  } catch (e) {
+    console.error(e);
+    fail('Could not load the sequence: ' + e.message);
+  }
+})();
 </script>
 </body>
 </html>
