@@ -134,8 +134,10 @@ const encoded = t => t.key.split('/').map(encodeURIComponent).join('/');
 
 function visibleTakes() {
   const words = $('q').value.trim().toLowerCase().split(/[\s/]+/).filter(Boolean);
-  if (!words.length) return takes.filter(t => t.move === move);
-  return takes.filter(t => words.every(w => t.key.toLowerCase().includes(w)));
+  if (!words.length) return takes.filter(t => t.move === move && !t.hidden);
+  // Hidden (shaky) sequences only turn up when their full ID is typed.
+  return takes.filter(t => words.every(w => t.key.toLowerCase().includes(w))
+    && (!t.hidden || words.includes(t.id.toLowerCase())));
 }
 
 function drawList() {
@@ -218,7 +220,8 @@ function open(t) {
 // move they carry on into the neighbouring move at either end.
 function go(step) {
   if (!current) return;
-  const list = $('q').value.trim() && visibleTakes().includes(current) ? visibleTakes() : takes;
+  const found = $('q').value.trim() ? visibleTakes() : [];
+  const list = found.includes(current) && found.length > 1 ? found : takes.filter(t => !t.hidden || t === current);
   open(list[(list.indexOf(current) + step + list.length) % list.length]);
 }
 
@@ -250,7 +253,7 @@ try {
     b.onclick = () => showMove(m.name);
     return b;
   }));
-  const first = fromHash() || takes[0];
+  const first = fromHash() || takes.find(t => !t.hidden) || takes[0];
   showMove(first.move);
   open(first);
 } catch (e) {

@@ -6,6 +6,8 @@ Build what index.html needs to browse the dataset: catalog.json and thumbs/.
 
 Every <move>/<sequence>.mseq.gz in the repo is listed in catalog.json and gets
 thumbs/<move>/<sequence>.webp, a strip of 8 poses spread over the sequence.
+Sequences named in tools/hidden.txt are marked as hidden, which keeps them out of
+the listings unless their ID is typed.
 Thumbnails that are already up to date are kept (--force redraws them all).
 
 Requires: numpy, pillow (python3 -m pip install numpy pillow)
@@ -24,6 +26,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 REPO = Path(__file__).resolve().parent.parent
+HIDDEN = REPO / 'tools' / 'hidden.txt'
 POSES = 8                 # index.html expects this many poses per strip
 W, H, SS = 128, 160, 2    # size of one pose in pixels, and supersampling
 LIGHT = np.array([0.35, 0.55, 0.76])    # unit vector towards the light
@@ -112,6 +115,11 @@ def main():
     a = ap.parse_args()
 
     moves, jobs, errors = [], [], []
+    hidden = set()
+    if HIDDEN.exists():
+        lines = (ln.split('#')[0].strip() for ln in HIDDEN.read_text().splitlines())
+        hidden = {ln for ln in lines if ln}
+    unknown = set(hidden)
     for d in sorted(REPO.iterdir()):
         if not d.is_dir() or d.name.startswith('.') or d.name in ('tools', 'thumbs'):
             continue
@@ -125,6 +133,9 @@ def main():
                 errors.append(f'{d.name}/{f.name}: {e}')
                 continue
             takes.append({'id': seq, 'frames': n, 'fps': round(fps, 3), 'bytes': f.stat().st_size})
+            if f'{d.name}/{seq}' in hidden:
+                takes[-1]['hidden'] = True
+                unknown.discard(f'{d.name}/{seq}')
             dst = REPO / 'thumbs' / d.name / f'{seq}.webp'
             if a.force or not dst.exists() or dst.stat().st_mtime < f.stat().st_mtime:
                 jobs.append((f, dst))
@@ -145,7 +156,9 @@ def main():
         json.dumps(m['name']), ',\n  '.join(json.dumps(t) for t in m['takes'])) for m in moves)
     (REPO / 'catalog.json').write_text('{"moves": [\n' + rows + '\n]}\n')
 
-    print(f'{len(moves)} moves, {sum(len(m["takes"]) for m in moves)} sequences in catalog.json')
+    print(f'{len(moves)} moves, {sum(len(m["takes"]) for m in moves)} sequences in catalog.json, {len(hidden - unknown)} of them hidden')
+    if unknown:
+        print('warning: in hidden.txt but not found: ' + ', '.join(sorted(unknown)))
     if errors:
         print('problems:\n  ' + '\n  '.join(errors))
         sys.exit(1)
