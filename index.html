@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1b1d21">
+<title>ATUNDA 3D dance library</title>
+<!-- Lists catalog.json and thumbs/, both written by tools/build_catalog.py. -->
+<style>
+  :root {
+    --stage: #1b1d21; --stage-ink: #f0eeee; --stage-dim: #a9a9b4;
+    --paper: #e6e5ec; --tile: #f4f3f7; --line: #c9c7d3;
+    --ink: #221f2e; --dim: #5d596c;
+    --clay: #b43f0e;                      /* the figures' colour, dark enough for text */
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body { height: 100dvh; display: flex; flex-direction: column; overflow: hidden;
+    background: var(--stage); color: var(--ink);
+    font: 16px/1.4 "Avenir Next", Avenir, "Segoe UI", Roboto, system-ui, sans-serif; }
+  button, input { font: inherit; color: inherit; }
+  button { cursor: pointer; touch-action: manipulation; }
+  :focus-visible { outline: 3px solid #6f8ff0; outline-offset: 2px; }
+
+  /* ---- stage: the player and what is playing ---- */
+  #stage { flex: none; height: 50dvh; min-width: 0; display: flex; flex-direction: column;
+    color: var(--stage-ink); padding-top: env(safe-area-inset-top); }
+  #now { display: flex; align-items: center; gap: 6px; padding: 6px 8px 6px 16px; }
+  #now div { flex: 1; min-width: 0; }
+  h1 { margin: 0; font-size: 19px; line-height: 1.2; font-weight: 700; text-transform: capitalize;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #meta { margin: 0; font-size: 13px; color: var(--stage-dim); min-height: 1.4em;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #now button, #now a { flex: none; width: 44px; height: 44px; display: grid; place-items: center;
+    border: 0; border-radius: 10px; background: none; color: inherit; }
+  #now svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 2;
+    stroke-linecap: round; stroke-linejoin: round; }
+  #player { flex: 1; min-height: 0; width: 100%; border: 0; display: block; background: var(--stage); }
+
+  /* ---- library: moves, then the sequences of one move ---- */
+  #library { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column;
+    background: var(--paper); }
+  #find { padding: 12px 16px 0; }
+  #find input { width: 100%; height: 44px; padding: 0 14px; border: 1px solid var(--line);
+    border-radius: 10px; background: var(--tile); }
+  #find input::placeholder { color: var(--dim); opacity: 1; }
+  #moves { flex: none; display: flex; gap: 6px; padding: 10px 16px; overflow-x: auto; scrollbar-width: none; }
+  #moves::-webkit-scrollbar { display: none; }
+  #moves button { flex: none; min-height: 40px; padding: 0 14px; border: 1px solid var(--line);
+    border-radius: 20px; background: none; text-transform: capitalize; }
+  #moves button[aria-pressed=true] { background: var(--ink); border-color: var(--ink); color: #fff; }
+  #list { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+    padding: 2px 16px calc(20px + env(safe-area-inset-bottom)); }
+  #count { margin: 0 0 8px; font-size: 14px; color: var(--dim); }
+  #grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(98px, 1fr)); gap: 8px;
+    margin: 0; padding: 0; list-style: none; }
+  .take { width: 100%; padding: 0; border: 2px solid transparent; border-radius: 10px; overflow: hidden;
+    background: var(--tile); text-align: left; display: block; }
+  .take[aria-current=true] { border-color: var(--clay); }
+  .take .pose { display: block; aspect-ratio: 4 / 5; overflow: hidden; }
+  .take img { display: block; width: 800%; height: 100%; transform: translateX(-37.5%); }
+  .take .label { display: flex; justify-content: space-between; gap: 4px; padding: 3px 8px 6px;
+    font-size: 14px; font-variant-numeric: tabular-nums; }
+  .take .label b { font-weight: 600; }
+  .take .label span { color: var(--dim); }
+  .take .move { display: block; padding: 0 8px; margin-bottom: -4px; font-size: 13px; color: var(--dim);
+    text-transform: capitalize; }
+  .take[aria-current=true] b { color: var(--clay); }
+  @media (hover: hover) {
+    #moves button:not([aria-pressed=true]):hover { background: var(--tile); }
+    #now button:hover, #now a:hover { background: #33363d; }
+    .take:hover { border-color: var(--line); }
+    .take[aria-current=true]:hover { border-color: var(--clay); }
+  }
+  @media (hover: hover) and (prefers-reduced-motion: no-preference) {
+    .take:hover img { animation: poses 1.6s steps(8, jump-none) infinite; }
+    @keyframes poses { from { transform: translateX(0); } to { transform: translateX(-87.5%); } }
+  }
+
+  /* ---- side by side: larger screens, and phones held sideways ---- */
+  @media (min-width: 900px), (orientation: landscape) and (max-height: 560px) {
+    body { flex-direction: row; }
+    #stage { flex: 1; height: auto; padding-left: env(safe-area-inset-left); }
+    #library { flex: none; width: clamp(290px, 36vw, 480px); padding-right: env(safe-area-inset-right); }
+  }
+  @media (min-width: 900px) and (min-height: 561px) {
+    #now { padding: 12px 14px 10px 24px; }
+    h1 { font-size: 26px; }
+    #meta { font-size: 15px; }
+    #find { padding-top: 18px; }
+    #moves { flex-wrap: wrap; overflow: visible; padding-bottom: 14px; }
+    #moves button { min-height: 36px; }
+    #grid { grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 10px; }
+  }
+</style>
+</head>
+<body>
+<main id="stage">
+  <div id="now">
+    <div>
+      <h1 id="title">ATUNDA 3D dance library</h1>
+      <p id="meta" aria-live="polite">Loading the list…</p>
+    </div>
+    <button id="prev" aria-label="Previous sequence" title="Previous sequence"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
+    <button id="next" aria-label="Next sequence" title="Next sequence"><svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg></button>
+    <a id="full" target="_blank" rel="noopener" aria-label="Open the player on its own" title="Open the player on its own"><svg viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-7 7M10 20H4v-6M4 20l7-7"/></svg></a>
+  </div>
+  <iframe id="player" title="3D player" allow="fullscreen"></iframe>
+</main>
+
+<section id="library" aria-label="Dance library">
+  <div id="find"><input id="q" type="search" placeholder="Find a move or number" aria-label="Find a move or number" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search"></div>
+  <div id="moves" role="group" aria-label="Dance moves"></div>
+  <div id="list">
+    <p id="count" aria-live="polite"></p>
+    <ul id="grid"></ul>
+  </div>
+</section>
+
+<script type="module">
+// Links to one sequence look like index.html#etighi/2149
+const $ = id => document.getElementById(id);
+const SITE = document.title;
+let takes = [], moves = [];
+let move = null;        // move shown in the grid
+let current = null;     // sequence in the player
+
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+function clock(t) {
+  const s = Math.round(t.frames / t.fps);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+const encoded = t => t.key.split('/').map(encodeURIComponent).join('/');
+
+function visibleTakes() {
+  const words = $('q').value.trim().toLowerCase().split(/[\s/]+/).filter(Boolean);
+  if (!words.length) return takes.filter(t => t.move === move);
+  return takes.filter(t => words.every(w => t.key.toLowerCase().includes(w)));
+}
+
+function drawList() {
+  const searching = $('q').value.trim() !== '';
+  const list = visibleTakes();
+  for (const b of $('moves').children) b.setAttribute('aria-pressed', !searching && b.dataset.move === move);
+  $('count').textContent = !searching ? plural(list.length, 'sequence')
+    : list.length ? `${plural(list.length, 'sequence')} found`
+    : 'Nothing found. Try a move name, or part of a number.';
+  $('grid').replaceChildren(...list.map(t => {
+    const li = document.createElement('li');
+    const b = document.createElement('button');
+    b.className = 'take';
+    b.dataset.key = t.key;
+    b.setAttribute('aria-label', `${t.move} ${t.id}, ${clock(t)}`);
+    const pose = document.createElement('span');
+    pose.className = 'pose';
+    const img = document.createElement('img');
+    img.loading = 'lazy'; img.alt = ''; img.width = 1024; img.height = 160;
+    img.src = `thumbs/${encoded(t)}.webp`;
+    pose.append(img);
+    b.append(pose);
+    if (searching) {
+      const m = document.createElement('span');
+      m.className = 'move'; m.textContent = t.move;
+      b.append(m);
+    }
+    const label = document.createElement('span'), id = document.createElement('b'), len = document.createElement('span');
+    label.className = 'label'; id.textContent = t.id; len.textContent = clock(t);
+    label.append(id, len);
+    b.append(label);
+    b.onclick = () => open(t);
+    li.append(b);
+    return li;
+  }));
+  markCurrent();
+}
+
+function markCurrent() {
+  for (const b of $('grid').querySelectorAll('.take')) {
+    if (b.dataset.key === current?.key) b.setAttribute('aria-current', 'true');
+    else b.removeAttribute('aria-current');
+  }
+}
+
+// Scroll only the box itself; scrollIntoView could also move the page.
+function reveal(box, el) {
+  if (!el) return;
+  const a = box.getBoundingClientRect(), b = el.getBoundingClientRect();
+  if (b.top < a.top) box.scrollTop -= a.top - b.top + 8;
+  else if (b.bottom > a.bottom) box.scrollTop += b.bottom - a.bottom + 8;
+  if (b.left < a.left) box.scrollLeft -= a.left - b.left + 16;
+  else if (b.right > a.right) box.scrollLeft += b.right - a.right + 16;
+}
+
+function showMove(name) {
+  move = name;
+  $('q').value = '';
+  drawList();
+  $('list').scrollTop = 0;
+  reveal($('moves'), $('moves').querySelector('[aria-pressed=true]'));
+}
+
+function open(t) {
+  current = t;
+  const url = `player.html?q=${encoded(t)}`;
+  // replace() keeps the browser's Back button from stepping through every sequence.
+  $('player').contentWindow.location.replace(new URL(url, location.href));
+  $('full').href = url;
+  $('title').textContent = `${t.move} ${t.id}`;
+  $('meta').textContent = `${clock(t)} · ${t.frames} frames · ${(t.bytes / 1e6).toFixed(1)} MB`;
+  document.title = `${t.move} ${t.id} · ${SITE}`;
+  history.replaceState(null, '', '#' + encoded(t));
+  if (!visibleTakes().includes(t)) showMove(t.move);
+  markCurrent();
+  reveal($('list'), $('grid').querySelector('[aria-current]'));
+}
+
+// Previous/next follow the grid (one move, or the search results). Within a
+// move they carry on into the neighbouring move at either end.
+function go(step) {
+  if (!current) return;
+  const list = $('q').value.trim() && visibleTakes().includes(current) ? visibleTakes() : takes;
+  open(list[(list.indexOf(current) + step + list.length) % list.length]);
+}
+
+function fromHash() {
+  let key = '';
+  try { key = decodeURIComponent(location.hash.slice(1)); } catch { /* malformed link */ }
+  return takes.find(t => t.key === key);
+}
+
+$('prev').onclick = () => go(-1);
+$('next').onclick = () => go(1);
+$('q').oninput = () => { drawList(); $('list').scrollTop = 0; };
+$('q').onkeydown = e => { if (e.key === 'Enter') $('q').blur(); };   // closes the phone keyboard
+addEventListener('resize', () => {          // e.g. a phone being turned
+  reveal($('moves'), $('moves').querySelector('[aria-pressed=true]'));
+  reveal($('list'), $('grid').querySelector('[aria-current]'));
+});
+addEventListener('hashchange', () => { const t = fromHash(); if (t && t !== current) open(t); });
+
+try {
+  const res = await fetch('catalog.json');
+  if (!res.ok) throw new Error(`catalog.json: ${res.status}`);
+  moves = (await res.json()).moves;
+  takes = moves.flatMap(m => m.takes.map(t => ({ ...t, move: m.name, key: `${m.name}/${t.id}` })));
+  $('moves').append(...moves.map(m => {
+    const b = document.createElement('button');
+    b.textContent = m.name;
+    b.dataset.move = m.name;
+    b.onclick = () => showMove(m.name);
+    return b;
+  }));
+  const first = fromHash() || takes[0];
+  showMove(first.move);
+  open(first);
+} catch (e) {
+  console.error(e);
+  $('meta').textContent = 'The list of sequences could not be loaded. Check your connection and reload the page.';
+}
+</script>
+</body>
+</html>
